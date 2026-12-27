@@ -20,7 +20,7 @@
  a{color:#9fd0ff} li{margin:6px 0} code{background:rgba(0,0,0,.35);padding:1px 6px;border-radius:6px}
 </style></head><body><div class="wrap">
 <h1>❄️ Snow Globe Office</h1>
-<p class="sub">My AI team lives in a snow globe on a Fly.io Sprite. Give them a task — they split it, work in parallel, and file the result to GitHub through a Sprites connector. <b>The GitHub token never enters the Sprite.</b></p>
+<p class="sub">My AI team lives in a snow globe on a Fly.io Sprite. Give them a task — they split it, work in parallel, and file the result to GitHub through a Sprites connector, with a copy archived to Box through a second connector. <b>Neither token ever enters the Sprite.</b></p>
 <div class="globe"><div class="snow">❄ ❅ ❄ ❆ ❄ ❅ ❄ ❆ ❄ ❅ ❄ ❆ ❄ ❅ ❄ ❆ ❄ ❅ ❄ ❆</div>
 <div class="team" id="team"></div></div>
 <div class="panel"><h3>Give the team a task</h3>
@@ -28,7 +28,7 @@
 <input id="topic" size="38" maxlength="200" value="99jcf/harness-workbench" aria-label="topic or owner/repo">
 <input id="passcode" type="password" size="14" placeholder="Demo passcode (if set)" aria-label="demo passcode">
 <button id="go">Dispatch team</button>
-<button id="tok">Check env for GitHub token</button>
+<button id="tok">Check env for GitHub/Box tokens</button>
 <p id="meta"></p><p id="tokout"></p></div>
 <div class="panel"><h3>Tasks</h3><ul id="tasks"></ul></div>
 <div class="panel"><h3>Audit log</h3><ul id="events"></ul></div>
@@ -41,10 +41,11 @@ async function refresh(){
  $('team').innerHTML=s.employees.map(e=>`<div class="card"><div class="avatar">${esc(e.emoji)}</div>
   <b>${esc(e.name)}</b><div class="role">${esc(e.role)}</div>
   <div class="status ${esc(e.status)}">${esc(e.status)}</div><div class="bubble">${esc(e.bubble)}</div></div>`).join('');
- $('meta').innerHTML=`Connector: <code>${esc(s.connector.source)}</code> · Reports repo: <code>${esc(s.repo)}</code>`;
+ $('meta').innerHTML=`Connector: <code>${esc(s.connector.source)}</code> · Box archive: <code>${esc(s.box?.source||'not-connected')}</code> · Reports repo: <code>${esc(s.repo)}</code>`;
  $('tasks').innerHTML=s.tasks.map(t=>`<li><b>${esc(t.title)}</b> — ${esc(t.status)}`+
   (t.resultUrl?` · <a href="${safeUrl(t.resultUrl)}">report</a>`:'')+
   (t.issueUrl?` · <a href="${safeUrl(t.issueUrl)}">issue</a>`:'')+
+  (t.box?` · 📦 Box: ${esc(t.box.status)} (${esc(t.box.file)})`:'')+
   (t.fileError?` · filed locally (${esc(t.fileError)})`:'')+`</li>`).join('')||'<li>No tasks yet.</li>';
  $('events').innerHTML=s.events.map(e=>`<li><code>${esc(e.at.slice(11,19))}</code> ${esc(e.msg)}</li>`).join('');
 }
@@ -54,6 +55,6 @@ $('go').onclick=async()=>{const type=$('type').value,v=$('topic').value;
  if(!r.ok){const e=await r.json().catch(()=>({}));$('tokout').textContent='⚠️ '+(e.error||('HTTP '+r.status));}
  refresh();};
 $('tok').onclick=async()=>{const t=await (await fetch('/api/token-check')).json();
- $('tokout').textContent=t.githubTokenInEnv?'⚠️ A GitHub token name exists in env!':'✅ No GitHub token in this Sprite\'s environment. The connector holds it.';};
+ $('tokout').textContent=(t.githubTokenInEnv||t.boxTokenInEnv)?'⚠️ A GitHub/Box token name exists in env!':'✅ No GitHub or Box token in this Sprite\'s environment. The connectors hold them.';};
 refresh();setInterval(refresh,2000);
 </script></body></html>

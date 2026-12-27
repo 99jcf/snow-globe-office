@@ -7,6 +7,12 @@
 //   2. `sprite-env connectors find github --json` (Sprites 2, in-Sprite CLI)
 //   3. GET http://sprite.internal/v1/gateway/list?provider=github (Sprites 2 HTTP)
 //   4. https://api.github.com unauthenticated (local dev fallback, read-only)
+//
+// Box archive (Hack-mas Box partner variant): after filing to GitHub, the
+// same report is archived to Box through a second Sprites connector
+// (provider=box), discovered the same way. No Box token enters the Sprite
+// either; if Box is not connected or the upload fails, the task still
+// completes and the result records box.status accordingly.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -89,11 +95,18 @@ function validateTopic(topic) {
 // /api/token-check, so the UI demo and the API can never disagree.
 const SECRET_NAME_RE = /token|secret|api_?key|passcode|password/i;
 const GITHUB_SECRET_RE = /github|gh_/i;
+// Boundary match so unrelated names merely containing "box" as a
+// substring (e.g. SANDBOX_TOKEN) don't false-positive, while
+// BOX_TOKEN / MY_BOX_SECRET still count.
+const BOX_SECRET_RE = /(^|_)box(_|$)/i;
 function envSecretNames() {
   return Object.keys(process.env).filter(k => SECRET_NAME_RE.test(k));
 }
 function githubTokenInEnv() {
   return envSecretNames().some(k => GITHUB_SECRET_RE.test(k));
+}
+function boxTokenInEnv() {
+  return envSecretNames().some(k => BOX_SECRET_RE.test(k));
 }
 function validateRepo(repo) {
   if (typeof repo !== 'string' || repo.length > 100) return 'repo must be owner/name (max 100 chars)';
@@ -113,6 +126,9 @@ const tasks = [];
 const events = [];
 let gateway = null; // { base, source } — only real connector gateways are cached
 let fallbackUntil = 0; // public-fallback is re-probed after this time, never cached for good
+let boxGateway = null; // same caching rule for the Box connector
+let boxRetryAfter = 0; // negative-cache for "Box not connected", re-probed after this
+let boxSource = process.env.BOX_GATEWAY_BASE_URL ? 'env' : 'not-connected'; // last known Box connector source, for /api/state (never the URL)
 
 function logEvent(type, msg) {
   const e = { at: new Date().toISOString(), type, msg };
@@ -156,7 +172,9 @@ async function discoverGateway() {
       { signal: AbortSignal.timeout(5000) });
     if (r.ok) {
       const j = await r.json();
-      const conn = (j.connections || []).find(c => c.gateway_base_url);
+      const conns = j.connections || [];
+      const conn = conns.find(c => c.gateway_base_url &&
+        /github/i.test(JSON.stringify(c))) || conns.find(c => c.gateway_base_url);
       if (conn) {
         gateway = { base: conn.gateway_base_url.replace(/\/$/, ''), source: 'gateway-list' };
         logEvent('connector', `GitHub connector discovered via gateway list: ${gateway.base}`);
@@ -230,6 +248,135 @@ async function createIssue(title, body) {
   const r = await gh('POST', `/repos/${OWNER}/${REPO}/issues`, { title, body });
   if (r.status === 201) return { ok: true, url: r.json.html_url };
   return { ok: false, reason: `issue -> ${r.status} ${r.text}` };
+}
+
+// ---------- Box archive via connector gateway ----------
+// Config: BOX_UPLOAD_URL (full upload URL override — when set, POST
+// straight to it, still with no Authorization header, skipping gateway
+// discovery), BOX_GATEWAY_BASE_URL (explicit override, like GitHub),
+// BOX_UPLOAD_PATH (path appended to the gateway base; default is the Box
+// upload API path — override if the gateway mounts it differently),
+// BOX_FOLDER_ID (parent folder, default "0" = Box root),
+// BOX_ARCHIVE=off disables archiving entirely.
+const BOX_UPLOAD_URL = (() => {
+  const u = process.env.BOX_UPLOAD_URL;
+  if (!u) return null;
+  try {
+    const parsed = new URL(u);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? u : null;
+  } catch { return null; }
+})();
+const BOX_UPLOAD_PATH = (() => {
+  const p = process.env.BOX_UPLOAD_PATH || '/upload/files/content';
+  return /^\/[^\s]*$/.test(p) ? p : '/upload/files/content';
+})();
+const BOX_FOLDER_ID = /^[0-9]{1,20}$/.test(process.env.BOX_FOLDER_ID || '')
+  ? process.env.BOX_FOLDER_ID : '0';
+const BOX_ARCHIVE_OFF = process.env.BOX_ARCHIVE === 'off';
+
+async function discoverBoxGateway() {
+  if (boxGateway) return boxGateway;
+  if (Date.now() < boxRetryAfter) return null;
+  if (process.env.BOX_GATEWAY_BASE_URL) {
+    boxGateway = { base: process.env.BOX_GATEWAY_BASE_URL.replace(/\/$/, ''), source: 'env' };
+    boxSource = 'env';
+    return boxGateway;
+  }
+  // Same discovery as GitHub: sprite-env CLI, then HTTP gateway list.
+  try {
+    let out = null;
+    for (const args of [['connectors','find','--json','box'],['connectors','find','box']]) {
+      try {
+        out = await new Promise((resolve, reject) => {
+          execFile('sprite-env', args, { timeout: 8000 },
+            (err, stdout) => err ? reject(err) : resolve(stdout));
+        });
+        break;
+      } catch (e) { logEvent('connector', `sprite-env (box) ${args.join(' ')}: ${e.message}`); }
+    }
+    if (!out) throw new Error('sprite-env find box failed');
+    const j = JSON.parse(out);
+    const url = j?.connector?.gateway_base_url || j?.gateway_base_url;
+    if (j?.match === 'connected' && url) {
+      boxGateway = { base: url.replace(/\/$/, ''), source: 'sprite-env' };
+      boxSource = 'sprite-env';
+      logEvent('connector', 'Box connector discovered via sprite-env');
+      return boxGateway;
+    }
+    logEvent('connector', `sprite-env find box: match=${j?.match || 'unknown'}`);
+  } catch (e) { logEvent('connector', `sprite-env (box) unavailable: ${e.message}`); }
+  try {
+    const r = await fetch('http://sprite.internal/v1/gateway/list?provider=box',
+      { signal: AbortSignal.timeout(5000) });
+    if (r.ok) {
+      const j = await r.json();
+      const conns = j.connections || [];
+      logEvent('connector', `gateway list (box): ${conns.map(c => String(c.provider || c.name || c.type || c.connector_type || c.id || '?')).join(',')}`);
+      const conn = conns.find(c => c.gateway_base_url && /box/i.test(JSON.stringify(c)))
+        || (conns.length > 1 ? conns.find(c => c.gateway_base_url && !/github/i.test(JSON.stringify(c))) : null);
+      if (conn) {
+        boxGateway = { base: conn.gateway_base_url.replace(/\/$/, ''), source: 'gateway-list' };
+        boxSource = 'gateway-list';
+        logEvent('connector', 'Box connector discovered via gateway list');
+        return boxGateway;
+      }
+    }
+  } catch (e) { logEvent('connector', `gateway list (box) unavailable: ${e.message}`); }
+  // No public fallback for Box: not connected is a normal state.
+  // Short negative-cache only, so connecting Box later is picked up.
+  boxRetryAfter = Date.now() + 15000;
+  boxSource = 'not-connected';
+  return null;
+}
+
+// Archive one report file to Box. Never throws: returns
+// { status: 'archived'|'failed'|'not-connected', file, ... }.
+async function archiveToBox(fileName, content) {
+  const file = String(fileName).replace(/[^\w.-]+/g, '-').slice(0, 120);
+  if (BOX_ARCHIVE_OFF) return { status: 'not-connected', file, reason: 'BOX_ARCHIVE=off' };
+  // Full-URL override wins and skips gateway discovery entirely.
+  let uploadUrl = BOX_UPLOAD_URL;
+  if (!uploadUrl) {
+    const g = await discoverBoxGateway();
+    if (!g) return { status: 'not-connected', file };
+    uploadUrl = g.base + BOX_UPLOAD_PATH;
+  }
+  const candidates = BOX_UPLOAD_URL ? [uploadUrl] : [...new Set([
+    uploadUrl,
+    uploadUrl.replace(/\/upload\/files\/content$/, '/2.0/files/content'),
+    uploadUrl.replace(/\/upload\/files\/content$/, '/api/2.0/files/content'),
+  ])];
+  for (const candidate of candidates) {
+  try {
+    const form = new FormData();
+    form.append('attributes', JSON.stringify({ name: file, parent: { id: BOX_FOLDER_ID } }));
+    form.append('file', new Blob([content], { type: 'text/markdown' }), file);
+    const r = await fetch(candidate, {
+      method: 'POST',
+      // NOTE: deliberately no Authorization header — the connector gateway
+      // identifies this Sprite and attaches the stored Box credential.
+      // Content-Type (multipart boundary) is set by fetch from FormData.
+      body: form,
+      signal: AbortSignal.timeout(20000),
+    });
+    const text = await r.text();
+    let json = null; try { json = JSON.parse(text); } catch {}
+    if (r.status === 200 || r.status === 201) {
+      const entry = json?.entries?.[0];
+      logEvent('box', `Report archived to Box: ${file}${entry?.id ? ` (id ${entry.id})` : ''}`);
+      return { status: 'archived', file, ...(entry?.id ? { id: String(entry.id) } : {}) };
+    }
+    logEvent('box', `Box upload failed: HTTP ${r.status} ${text.slice(0, 120)}`);
+    if ((r.status !== 404 && r.status !== 403) || candidate === candidates[candidates.length - 1]) {
+      return { status: 'failed', file, reason: `box upload -> ${r.status} ${text.slice(0, 200)}` };
+    }
+    continue;
+  } catch (e) {
+    logEvent('box', `Box upload failed: ${e.message}`);
+    return { status: 'failed', file, reason: e.message };
+  }
+  }
+  return { status: 'failed', file, reason: 'box upload -> no candidate path worked' };
 }
 
 // ---------- optional model (OpenAI-compatible), rule-engine fallback ----------
@@ -309,9 +456,9 @@ async function runTask(task) {
       setEmp('reviewer', 'working', 'Checking for secrets & errors…');
       await sleep(1100);
       // Boolean only — never publish env var names (state/report are public).
-      task.tokenCheck = githubTokenInEnv()
-        ? 'FOUND — a GitHub token exists in env (name withheld)'
-        : 'clean — no GitHub token in env';
+      task.tokenCheck = (githubTokenInEnv() || boxTokenInEnv())
+        ? 'FOUND — a GitHub/Box token exists in env (name withheld)'
+        : 'clean — no GitHub or Box token in env';
       setEmp('reviewer', 'done', task.tokenCheck);
     })());
     await Promise.all(jobs);
@@ -319,15 +466,22 @@ async function runTask(task) {
     const { text, via } = await summarize(task.title, task.facts || '');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const slug = task.type;
-    const report = (`# ${escapeHtml(task.title)}\n\n_Generated by Snow Globe Office (Fly.io Sprite) · ${new Date().toISOString()} · summary via ${via}_\n\n## Findings\n\n${String(text).replace(/</g, '&lt;').replace(/>/g, '&gt;')}\n\n## Security note\n\nEnv token check: **${task.tokenCheck}**. GitHub calls went through the Sprites connector gateway; the credential lives outside the Sprite.\n`).slice(0, MAX_REPORT_CHARS);
+    const report = (`# ${escapeHtml(task.title)}\n\n_Generated by Snow Globe Office (Fly.io Sprite) · ${new Date().toISOString()} · summary via ${via}_\n\n## Findings\n\n${String(text).replace(/</g, '&lt;').replace(/>/g, '&gt;')}\n\n## Security note\n\nEnv token check: **${task.tokenCheck}**. GitHub and Box calls went through Sprites connector gateways; the credentials live outside the Sprite.\n`).slice(0, MAX_REPORT_CHARS);
     task.report = report;
 
     setEmp('engineer', 'working', 'Filing to GitHub via connector…');
-    const filed = await commitFile(`reports/${slug}-${stamp}.md`, report, `Snow Globe Office: ${task.title}`);
+    const reportFile = `${slug}-${stamp}.md`;
+    const filed = await commitFile(`reports/${reportFile}`, report, `Snow Globe Office: ${task.title}`);
+    // Archive the same report to Box through its own connector. This is
+    // best-effort by design: archived / failed / not-connected is recorded
+    // on the task and never blocks or fails the GitHub main flow.
+    setEmp('engineer', 'working', 'Archiving report to Box via connector…');
+    task.box = await archiveToBox(reportFile, report);
     if (filed.ok) {
       task.resultUrl = filed.url;
       logEvent('github', `Report committed: ${filed.url}`);
-      const issue = await createIssue(`[Snow Globe Office] ${task.title}`, `Report filed: ${filed.url}\n\n${text}`);
+      const issue = await createIssue(`[Snow Globe Office] ${task.title}`,
+        `Report filed: ${filed.url}\nBox archive: ${task.box.status} (${task.box.file})\n\n${text}`);
       if (issue.ok) { task.issueUrl = issue.url; logEvent('github', `Issue opened: ${issue.url}`); }
     } else {
       // Demo must never die: keep the report locally and say why.
@@ -390,13 +544,13 @@ const server = http.createServer(async (req, res) => {
       const g = await discoverGateway();
       // Never expose the gateway URL: it embeds the connection id.
       return send(res, 200, { employees, tasks: tasks.slice(-10).reverse(), events: events.slice(-30).reverse(),
-        connector: { source: g.source }, repo: `${OWNER}/${REPO}`,
+        connector: { source: g.source }, box: { source: boxSource }, repo: `${OWNER}/${REPO}`,
         limits: { ratePerMinute: RATE_PER_IP, maxConcurrent: MAX_CONCURRENT, maxQueued: MAX_QUEUED,
           queued: taskQueue.length, running: runningTasks, passcodeRequired: !!DEMO_PASSCODE } });
     }
     if (url.pathname === '/api/token-check') {
       // Boolean only: env var names themselves are not published.
-      return send(res, 200, { githubTokenInEnv: githubTokenInEnv() });
+      return send(res, 200, { githubTokenInEnv: githubTokenInEnv(), boxTokenInEnv: boxTokenInEnv() });
     }
     if (url.pathname === '/api/tasks' && req.method === 'POST') {
       // Rate-limit every dispatch attempt (incl. bad passcodes) per IP + globally.

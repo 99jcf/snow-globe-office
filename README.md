@@ -6,6 +6,9 @@ Give the team a task. The project manager splits it; a researcher, an engineer
 and a reviewer work in parallel (visible live in the office UI); the finished
 report is committed to GitHub and an issue is opened — all through a
 **Sprites connector**, so **the GitHub token never enters the Sprite**.
+A copy of every report is also **archived to Box** through a second
+Sprites connector (Box partner variant) — the Box token never enters
+the Sprite either.
 
 Built for Fly.io Hack-mas (Dec 26 2026 – Jan 1 2027).
 
@@ -15,10 +18,12 @@ Built for Fly.io Hack-mas (Dec 26 2026 – Jan 1 2027).
 Browser ──> Sprite: node server.mjs (zero dependencies, port 8080)
               ├─ Office UI: 4 employees, live status + speech bubbles
               ├─ PM splits task → researcher / engineer / reviewer in parallel
-              ├─ Reviewer checks env: no GitHub token present
-              └─ GitHub API ──> connector gateway ──> api.github.com
-                                   (gateway attaches the credential;
-                                    this process sends no Authorization header)
+              ├─ Reviewer checks env: no GitHub/Box token present
+              ├─ GitHub API ──> connector gateway ──> api.github.com
+              │                    (gateway attaches the credential;
+              │                     this process sends no Authorization header)
+              └─ Box upload ──> connector gateway ──> upload.box.com
+                                   (same: no Authorization header sent)
 ```
 
 Connector discovery inside the Sprite (per Fly.io docs):
@@ -26,6 +31,29 @@ Connector discovery inside the Sprite (per Fly.io docs):
 2. `sprite-env connectors find github --json` → `connector.gateway_base_url`, else
 3. `GET http://sprite.internal/v1/gateway/list?provider=github`, else
 4. unauthenticated `api.github.com` (local dev only, read-only).
+
+## Box archive variant
+
+After the GitHub filing, the same report markdown is uploaded to Box via
+the Box connector gateway (`POST …/api/2.0/files/content`, multipart
+`attributes` + `file`, parent folder id `0` by default). Discovery mirrors
+GitHub: `BOX_GATEWAY_BASE_URL` env override, else
+`sprite-env connectors find box --json`, else
+`GET http://sprite.internal/v1/gateway/list?provider=box`.
+
+Box is best-effort by design: if the connector is not connected or the
+upload fails, the task still completes via GitHub and the result records
+`box: { status: "archived" | "failed" | "not-connected", file }` (shown in
+the UI task list and in the GitHub issue). Connecting Box later is picked
+up automatically (15 s negative-cache). Env knobs:
+
+| Env | Default | Meaning |
+|---|---|---|
+| `BOX_UPLOAD_URL` | unset | Full upload URL override: when set, reports are POSTed straight to this URL (still no Authorization header), skipping gateway discovery and `BOX_UPLOAD_PATH`. |
+| `BOX_GATEWAY_BASE_URL` | unset | Explicit Box connector gateway base URL override. |
+| `BOX_UPLOAD_PATH` | `/api/2.0/files/content` | Path appended to the gateway base for uploads; override if the gateway mounts the Box upload API elsewhere. |
+| `BOX_FOLDER_ID` | `0` | Box parent folder id (`0` = root). |
+| `BOX_ARCHIVE` | unset | Set to `off` to disable Box archiving. |
 
 ## Task types
 
@@ -75,7 +103,8 @@ node test.mjs            # end-to-end self-test with a mock connector gateway
 
 ## Security demo point
 
-Click **“Check env for GitHub token”** in the UI, or in the Sprite run
-`env | grep -i github` — nothing. Yet the team just committed to GitHub.
+Click **“Check env for GitHub/Box tokens”** in the UI, or in the Sprite run
+`env | grep -iE 'github|box'` — nothing. Yet the team just committed to
+GitHub and archived to Box.
 The connector holds the credential outside the sandbox; access policy is
 scoped by Sprite name prefix (`snow-globe-office`).
