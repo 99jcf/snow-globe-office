@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Snow Globe Office — an AI team in a Fly.io Sprite</title>
+<style>
+ body{font-family:system-ui,sans-serif;margin:0;background:linear-gradient(#0b1e3a,#123a6b);color:#eef4ff;min-height:100vh}
+ .wrap{max-width:960px;margin:0 auto;padding:24px}
+ h1{margin:.2em 0}.sub{opacity:.85}
+ .globe{background:rgba(255,255,255,.08);border:2px solid rgba(255,255,255,.35);border-radius:28px;padding:20px;position:relative;overflow:hidden}
+ .snow{position:absolute;inset:0;pointer-events:none;font-size:14px;opacity:.7;animation:fall 9s linear infinite}
+ @keyframes fall{from{transform:translateY(-30px)}to{transform:translateY(30px)}}
+ .team{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;position:relative}
+ .card{background:rgba(255,255,255,.12);border-radius:16px;padding:16px}
+ .avatar{font-size:42px}.role{opacity:.8;font-size:13px}
+ .status{font-weight:700;text-transform:uppercase;font-size:12px;letter-spacing:.08em}
+ .working{color:#ffd166}.done{color:#7bf1a8}.idle{color:#bcd6ff}
+ .bubble{background:#fff;color:#123;border-radius:12px;padding:8px 10px;margin-top:10px;font-size:14px;min-height:36px}
+ .panel{background:rgba(255,255,255,.1);border-radius:16px;padding:16px;margin-top:16px}
+ input,select,button{font-size:15px;padding:9px;border-radius:9px;border:0}
+ button{background:#ffd166;font-weight:700;cursor:pointer}
+ a{color:#9fd0ff} li{margin:6px 0} code{background:rgba(0,0,0,.35);padding:1px 6px;border-radius:6px}
+</style></head><body><div class="wrap">
+<h1>❄️ Snow Globe Office</h1>
+<p class="sub">My AI team lives in a snow globe on a Fly.io Sprite. Give them a task — they split it, work in parallel, and file the result to GitHub through a Sprites connector. <b>The GitHub token never enters the Sprite.</b></p>
+<div class="globe"><div class="snow">❄ ❅ ❄ ❆ ❄ ❅ ❄ ❆ ❄ ❅ ❄ ❆ ❄ ❅ ❄ ❆ ❄ ❅ ❄ ❆</div>
+<div class="team" id="team"></div></div>
+<div class="panel"><h3>Give the team a task</h3>
+<select id="type"><option value="repo-audit" selected>Repo audit (live GitHub data)</option><option value="research">Research report</option><option value="daily-brief">Daily brief</option></select>
+<input id="topic" size="38" maxlength="200" value="99jcf/harness-workbench" aria-label="topic or owner/repo">
+<input id="passcode" type="password" size="14" placeholder="Demo passcode (if set)" aria-label="demo passcode">
+<button id="go">Dispatch team</button>
+<button id="tok">Check env for GitHub token</button>
+<p id="meta"></p><p id="tokout"></p></div>
+<div class="panel"><h3>Tasks</h3><ul id="tasks"></ul></div>
+<div class="panel"><h3>Audit log</h3><ul id="events"></ul></div>
+</div><script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const safeUrl=u=>/^https:\/\/github\.com\//.test(u||'')?esc(u):'#';
+async function refresh(){
+ const s=await (await fetch('/api/state')).json();
+ $('team').innerHTML=s.employees.map(e=>`<div class="card"><div class="avatar">${esc(e.emoji)}</div>
+  <b>${esc(e.name)}</b><div class="role">${esc(e.role)}</div>
+  <div class="status ${esc(e.status)}">${esc(e.status)}</div><div class="bubble">${esc(e.bubble)}</div></div>`).join('');
+ $('meta').innerHTML=`Connector: <code>${esc(s.connector.source)}</code> · Reports repo: <code>${esc(s.repo)}</code>`;
+ $('tasks').innerHTML=s.tasks.map(t=>`<li><b>${esc(t.title)}</b> — ${esc(t.status)}`+
+  (t.resultUrl?` · <a href="${safeUrl(t.resultUrl)}">report</a>`:'')+
+  (t.issueUrl?` · <a href="${safeUrl(t.issueUrl)}">issue</a>`:'')+
+  (t.fileError?` · filed locally (${esc(t.fileError)})`:'')+`</li>`).join('')||'<li>No tasks yet.</li>';
+ $('events').innerHTML=s.events.map(e=>`<li><code>${esc(e.at.slice(11,19))}</code> ${esc(e.msg)}</li>`).join('');
+}
+$('go').onclick=async()=>{const type=$('type').value,v=$('topic').value;
+ const r=await fetch('/api/tasks',{method:'POST',headers:{'content-type':'application/json','x-demo-passcode':$('passcode').value},
+ body:JSON.stringify(type==='repo-audit'?{type,repo:v}:{type,topic:v})});
+ if(!r.ok){const e=await r.json().catch(()=>({}));$('tokout').textContent='⚠️ '+(e.error||('HTTP '+r.status));}
+ refresh();};
+$('tok').onclick=async()=>{const t=await (await fetch('/api/token-check')).json();
+ $('tokout').textContent=t.githubTokenInEnv?'⚠️ A GitHub token name exists in env!':'✅ No GitHub token in this Sprite\'s environment. The connector holds it.';};
+refresh();setInterval(refresh,2000);
+</script></body></html>
